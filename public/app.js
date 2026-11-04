@@ -137,6 +137,40 @@ function nextText(o, fruitLabel) {
   return '';
 }
 
+// A bride who pops up from behind the top of the tree while it's flowering: face, shoulders,
+// both hands gripping the leaves and one waving. She sits behind the canopy, so sliding her
+// down hides her completely.
+function brideSvg(seedText) {
+  let h = 0;
+  for (const c of String(seedText)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const delay = -((h % 90) / 10); // stagger trees so they don't all pop up at once
+  const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const skin = '#c98e64', hair = '#4e342e', line = '#d9d9d9';
+  const wave = still ? '' : '<animateTransform attributeName="transform" type="rotate" values="-18 116 40; 18 116 40; -18 116 40" dur="0.7s" repeatCount="indefinite"/>';
+  return `<g class="bride" style="animation-delay:${delay}s">
+      <path d="M86 9 Q74 30 77 58 L123 58 Q126 30 114 9 Z" fill="#fff" opacity=".88" stroke="${line}" stroke-width=".6"/>
+      <rect x="96.5" y="28" width="7" height="8" fill="${skin}"/>
+      <path d="M79 60 Q80 39 92 36 L108 36 Q120 39 121 60 Z" fill="#fff" stroke="${line}" stroke-width=".7"/>
+      <path d="M92 36 Q96 42 100 39 Q104 42 108 36" fill="${skin}"/>
+      <path d="M86 46 Q100 50 114 46" stroke="${line}" stroke-width=".7" fill="none"/>
+      <circle cx="100" cy="20" r="11" fill="${skin}"/>
+      <path d="M89 20 Q88 7 100 7.5 Q112 7 111 19 Q108 13 100 13.5 Q92 13 89 20 Z" fill="${hair}"/>
+      <circle cx="100" cy="6" r="3.6" fill="${hair}"/>
+      <path d="M90 11 Q100 5 110 11" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/>
+      <circle cx="95" cy="7.6" r="1.4" fill="#f8bbd0"/><circle cx="100" cy="6.2" r="1.4" fill="#fff"/><circle cx="105" cy="7.6" r="1.4" fill="#f8bbd0"/>
+      <ellipse cx="96" cy="20" rx="1.2" ry="1.6" fill="#3e2723"/><ellipse cx="104" cy="20" rx="1.2" ry="1.6" fill="#3e2723"/>
+      <circle cx="93.5" cy="24" r="1.8" fill="#e57373" opacity=".45"/><circle cx="106.5" cy="24" r="1.8" fill="#e57373" opacity=".45"/>
+      <path d="M96.5 25 Q100 28.5 103.5 25" stroke="#8d4a3a" stroke-width="1" fill="none" stroke-linecap="round"/>
+      <path d="M85 40 Q78 47 77.5 55" stroke="${skin}" stroke-width="4" fill="none" stroke-linecap="round"/>
+      <g><circle cx="77" cy="58" r="3.8" fill="${skin}"/><path d="M74.2 60.5 v2.8 M76.8 61.4 v3 M79.4 60.5 v2.8" stroke="${skin}" stroke-width="1.6" stroke-linecap="round"/></g>
+      <g>${wave}
+        <path d="M116 40 Q122 33 124 22" stroke="${skin}" stroke-width="4" fill="none" stroke-linecap="round"/>
+        <circle cx="124.5" cy="19.5" r="3.8" fill="${skin}"/>
+        <path d="M122 16.5 v-3 M124.5 15.8 v-3.4 M127 16.5 v-3 M128.2 19.6 h2.6" stroke="${skin}" stroke-width="1.6" stroke-linecap="round"/>
+      </g>
+    </g>`;
+}
+
 // The tree + basket picture for one person.
 function orchardSvg(o, fruitName, { label = '' } = {}) {
   const ft = fruitType(fruitName);
@@ -189,10 +223,11 @@ function orchardSvg(o, fruitName, { label = '' } = {}) {
   const branches = [[100, 130, 70, 96, 6], [100, 130, 132, 92, 6], [100, 124, 100, 70, 6], [84, 108, 60, 100, 3.5], [116, 106, 140, 104, 3.5], [100, 94, 82, 66, 3.5], [100, 92, 120, 64, 3.5]]
     .map(([x1, y1, x2, y2, w]) => `<path d="M${x1} ${y1} Q${(x1 + x2) / 2} ${(y1 + y2) / 2 + 6} ${x2} ${y2}" stroke="#8d6e4c" stroke-width="${w}" fill="none" stroke-linecap="round"/>`).join('');
 
-  return `<svg class="orchard" viewBox="0 0 300 200" role="img" aria-label="${esc(label)}'s ${esc(ft.label.toLowerCase())} tree: ${esc(stageText(o))}, ${n} in the basket">
+  return `<svg class="orchard" viewBox="0 -26 300 226" role="img" aria-label="${esc(label)}'s ${esc(ft.label.toLowerCase())} tree: ${esc(stageText(o))}, ${n} in the basket">
     <ellipse cx="160" cy="191" rx="135" ry="7" fill="var(--ground)"/>
     ${fallen}
     <g transform="translate(100 190) scale(${scale}) translate(-100 -190)">
+      ${stage === 'flowers' ? brideSvg(label) : ''}
       <path d="M93 190 C96 165 97 145 95 126 L105 126 C103 145 104 165 107 190 Z" fill="#8d6e4c"/>
       ${branches}${canopy}${onTree}
     </g>

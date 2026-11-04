@@ -178,6 +178,18 @@ svg.orchard .on-tree > g > circle:first-child, svg.orchard .on-tree > g > ellips
 label.check { display: flex; align-items: flex-start; gap: 10px; color: var(--text); font-weight: 400; padding-top: 22px; cursor: pointer; }
 label.check input { width: 18px; height: 18px; margin: 2px 0 0; flex: none; accent-color: var(--accent); }
 @media (max-width: 520px) { label.check { padding-top: 0; } }
+/* Bride popping up from behind a flowering tree: up, down, up again, then a pause. */
+svg.orchard .bride { animation: bride-peek 9s ease-in-out infinite; transform: translateY(40px); }
+@keyframes bride-peek {
+  0%, 6%    { transform: translateY(40px); }
+  11%       { transform: translateY(-27px); }
+  13%, 24%  { transform: translateY(-24px); }
+  30%, 38%  { transform: translateY(40px); }
+  43%       { transform: translateY(-27px); }
+  45%, 56%  { transform: translateY(-24px); }
+  62%, 100% { transform: translateY(40px); }
+}
+@media (prefers-reduced-motion: reduce) { svg.orchard .bride { animation: none; transform: translateY(-14px); } }
 .orchard-stage { text-align: center; font-size: 12px; color: var(--muted); }
 .stage-line { margin: 10px 0 0; font-size: 14px; }
 .stage-note { margin-left: 6px; font-weight: 600; color: var(--text); }
