@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler d1 migrations apply move-club --local && wrangler dev",
-    "deploy": "wrangler d1 migrations apply move-club --remote && wrangler deploy"
+    "deploy": "wrangler d1 migrations apply move-club --remote && wrangler deploy",
+    "reset-password": "node scripts/reset-password.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

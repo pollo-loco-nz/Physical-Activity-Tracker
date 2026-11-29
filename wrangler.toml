@@ -20,3 +20,5 @@ TIMEZONE = "Pacific/Auckland"
 # Secret (not in this file): INVITE_CODE
 #   npx wrangler secret put INVITE_CODE
 # For local dev, put INVITE_CODE=... in a .dev.vars file instead.
+# Optional local-only login override in .dev.vars (do not set in production):
+#   DEV_LOGIN_PASSWORD=... (accepted only on localhost/127.0.0.1)

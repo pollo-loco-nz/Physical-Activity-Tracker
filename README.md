@@ -53,6 +53,27 @@ This uses a throwaway database on your own computer, not the real one.
 | `TIMEZONE` | Pacific/Auckland | Used to work out "today" for dates |
 | `PBKDF2_ITERATIONS` | 10000 | Kept low to fit the free plan's 10 ms CPU limit; raise on a paid plan (existing passwords keep working) |
 
+## Reset a user's password
+
+Use [scripts/reset-password.mjs](scripts/reset-password.mjs) to reset a member's password and log out their active sessions in either the local or live (`--remote`) D1 database:
+
+```bash
+# Generate a random 16-character temporary password on the live database
+npm run reset-password -- --remote --username alice --generate
+
+# Or pass/prompt for a specific password (min 8 characters) on local or remote
+npm run reset-password -- --local --username alice --password "newpassword"
+npm run reset-password -- --remote --username alice
+```
+
+Keep the `--` after `npm run reset-password` so npm forwards the flags to the script. Add `--yes` (`-y`) to skip the confirmation prompt on `--remote`, or `-h` to see all flags.
+
+**Common gotchas:**
+
+- **Run it at a free shell prompt, not inside `npm run dev`:** `wrangler dev` listens for single-key hotkeys in its terminal. Typing a command while `npm run dev` is running triggers those hotkeys instead of running your command — for example, `e` opens *Welcome to Local Explorer* browser tabs and `t` starts a public `*.trycloudflare.com` Quick Tunnel and prints a QR code. If that happens, press `t` to close the tunnel (or `Ctrl+C` / `x` / `q` to stop `wrangler dev`), close the extra browser tabs, and run the command in a separate terminal or after stopping `wrangler dev`.
+- **`In a non-interactive environment, it's necessary to set a CLOUDFLARE_API_TOKEN...`:** The script invokes `wrangler` with piped stdio, so Wrangler treats it as non-interactive and will not launch browser login automatically if you aren't logged in (or your OAuth token expired). Run `npx wrangler login` first in an interactive terminal (you can check status with `npx wrangler whoami`), or on headless/SSH machines set `CLOUDFLARE_API_TOKEN` (with **Account → D1 → Edit** permission) before running the command.
+- **`bash: scripts/reset-password.mjs: Permission denied`:** The script file is not marked executable (`-rw-r--r--`), so invoking `scripts/reset-password.mjs` directly without `node` fails. Run it with `npm run reset-password -- ...` or `node scripts/reset-password.mjs ...` on one line (or run `chmod +x scripts/reset-password.mjs` first).
+
 ## API quick start
 
 Generate a key in **Settings → API key**, then:
@@ -74,10 +95,11 @@ Endpoints: `GET/POST /api/activities`, `GET/PATCH/DELETE /api/activities/:id`, `
 ## Layout
 
 ```
-src/index.js            Worker: router, auth, all API handlers
-migrations/0001_init.sql D1 schema
-public/                 Frontend (plain HTML/CSS/JS, Chart.js vendored)
-wrangler.toml           Cloudflare config
+src/index.js               Worker: router, auth, all API handlers
+migrations/0001_init.sql   D1 schema
+public/                    Frontend (plain HTML/CSS/JS, Chart.js vendored)
+scripts/reset-password.mjs CLI script to reset a user's D1 password
+wrangler.toml              Cloudflare config
 ```
 
 ## How to contribute
