@@ -11,9 +11,10 @@ A small activity board for a group of friends: log activities and weight, grow a
 - **Feed** down the side showing what everyone's been doing, grouped by day
 - **Dashboard**: everyone's tree and basket, leaderboard ranked by fruit, activity race, activities per day, everyone's weight, minutes per person, activity types
 - **Profiles**: big tree + basket, streaks, totals, height/weight, weekly activity, weight trend, full history (edit/delete your own)
+- **Gym tracker (private)**: extra **Gym** tab visible only to the logged-in profile — create exercises/machines locked to `kg` or `lb`, group them into custom routines (exercises can belong to multiple routines), log sets/reps/weights pre-filled from last time with timestamps, flag failure sets with optional notes, view per-exercise history with weight-only progress charts, and import past workouts via **Import CSV**
 - **REST API** with a personal API key per person — docs are on the in-app **API** page
 
-Everything is visible to every logged-in member; you can only change your own data.
+Everything on the shared board is visible to every logged-in member (you can only change your own data). **Gym** data (exercises, routines, logs, and sets) is strictly private to your logged-in profile and excluded from the feed, dashboard, and other users' views.
 
 ## Deploy (about 5 minutes)
 
@@ -34,6 +35,51 @@ npm run deploy
 ```
 
 Wrangler prints your URL (e.g. `https://move-club.<you>.workers.dev`). Send friends the link and the invite code. To close sign-ups once everyone's in: `npx wrangler secret delete INVITE_CODE`.
+
+## Push code changes to Git & deploy to Cloudflare (without dev data)
+
+Local dev data stays on your machine — `.wrangler/` (your local D1 database), `.dev.vars` (local invite code/overrides), and `node_modules/` are ignored by `.gitignore`, and personal export files like `workouts_export-v2.csv` are untracked and must **not** be committed.
+
+### 1. Check and push only the code & migration to Git
+
+Stage the exact files instead of `git add .` so personal CSVs or local files are never swept in:
+
+```bash
+# Quick syntax checks
+node --check src/index.js
+node --check public/app.js
+
+# Review what changed
+git status
+
+# Stage only code, migration, and docs (excludes workouts_export-v2.csv, .dev.vars, .wrangler/)
+git add migrations/0005_gym_tracker.sql src/index.js public/index.html public/styles.css public/app.js README.md
+
+# Double-check staged files before committing
+git diff --cached --stat
+
+# Commit and push (replace 'main' with your feature branch if opening a PR)
+git commit -m "Add private gym workout tracker and CSV import"
+git push
+```
+
+### 2. Deploy the migration and Worker to Cloudflare
+
+Deployment sends **only** the Worker code, static assets in `public/`, and schema migrations in `migrations/`. It never uploads `.wrangler/` (local dev rows), `.dev.vars`, or `workouts_export-v2.csv`.
+
+```bash
+# Confirm you are authenticated with Cloudflare
+npx wrangler whoami   # run `npx wrangler login` if needed
+
+# Apply any pending migrations (e.g. 0005_gym_tracker.sql) to remote D1 and deploy
+npm run deploy
+```
+
+*(That runs `wrangler d1 migrations apply move-club --remote && wrangler deploy`.)*
+
+### 3. Import past workouts into your live account (optional)
+
+Once deployed, sign in to your live site, open the **Gym** tab, click **Import CSV**, and select `workouts_export-v2.csv`. It imports privately into your logged-in profile and skips duplicates if uploaded again.
 
 ## Run locally
 
@@ -90,13 +136,13 @@ curl -X POST https://YOUR-URL/api/weight \
   -d '{"date":"2026-10-23","weight_kg":78.4}'
 ```
 
-Endpoints: `GET/POST /api/activities`, `GET/PATCH/DELETE /api/activities/:id`, `GET/POST /api/weight`, `DELETE /api/weight/:date`, `GET /api/feed`, `GET /api/users`, `GET /api/users/:username`, `GET/PATCH /api/me`. Errors are `{"error": "..."}` with a 4xx status.
+Endpoints: `GET/POST /api/activities`, `GET/PATCH/DELETE /api/activities/:id`, `GET/POST /api/weight`, `DELETE /api/weight/:date`, `GET /api/feed`, `GET /api/users`, `GET /api/users/:username`, `GET/PATCH /api/me`. Private gym endpoints (strictly scoped to your own account): `GET /api/gym/overview`, `POST /api/gym/import`, `POST /api/gym/exercises`, `GET/PATCH/DELETE /api/gym/exercises/:id`, `POST /api/gym/routines`, `PATCH/DELETE /api/gym/routines/:id`, `POST /api/gym/logs`, `PATCH/DELETE /api/gym/logs/:id`. Errors are `{"error": "..."}` with a 4xx status.
 
 ## Layout
 
 ```
 src/index.js               Worker: router, auth, all API handlers
-migrations/0001_init.sql   D1 schema
+migrations/                Numbered D1 schema migrations (0001_init.sql … 0005_gym_tracker.sql)
 public/                    Frontend (plain HTML/CSS/JS, Chart.js vendored)
 scripts/reset-password.mjs CLI script to reset a user's D1 password
 wrangler.toml              Cloudflare config
@@ -122,7 +168,8 @@ Anyone in the group can suggest a change. Nobody (including the owner) changes t
 - New libraries or packages — the app deliberately has none besides Chart.js. Ask first.
 
 **Never commit**
-- `.dev.vars`, passwords, API keys or anything from your Cloudflare account. (`.gitignore` already blocks `.dev.vars`.)
+- `.dev.vars`, `.wrangler/` (local dev database), passwords, API keys, or anything from your Cloudflare account (`.gitignore` already blocks `.dev.vars` and `.wrangler/`).
+- Personal workout exports such as `workouts_export-v2.csv`.
 
 New to all this? The next section walks you through everything.
 

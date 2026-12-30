@@ -507,6 +507,718 @@ async function config({ env }) {
   });
 }
 
+// ---------- gym (strictly private per user) ----------
+
+const GYM_UNITS = ['kg', 'lb'];
+
+function parsePositiveId(v, label = 'id') {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) throw new HttpError(404, `No such ${label}`);
+  return n;
+}
+
+function validateIdList(raw, field) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new HttpError(400, `${field} must be a list`);
+  if (raw.length > 100) throw new HttpError(400, `${field} can contain at most 100 items`);
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const n = Number(item);
+    if (!Number.isInteger(n) || n <= 0) throw new HttpError(400, `${field} must contain valid IDs`);
+    if (!seen.has(n)) { seen.add(n); out.push(n); }
+  }
+  return out;
+}
+
+function validateGymSets(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) throw new HttpError(400, 'Add at least one set');
+  if (raw.length > 50) throw new HttpError(400, 'At most 50 sets per exercise log');
+  return raw.map((s, idx) => {
+    if (!s || typeof s !== 'object' || Array.isArray(s)) throw new HttpError(400, `Set ${idx + 1} is invalid`);
+    const weight = num(s.weight, `Set ${idx + 1} weight`, 0, 2000);
+    if (weight === null) throw new HttpError(400, `Set ${idx + 1} weight is required`);
+    const isFailure = s.is_failure ? 1 : 0;
+    const reps = num(s.reps, `Set ${idx + 1} reps`, isFailure ? 0 : 1, 1000, { integer: true });
+    if (reps === null) throw new HttpError(400, `Set ${idx + 1} reps is required`);
+    const notes = s.notes == null ? '' : str(String(s.notes), `Set ${idx + 1} notes`, 0, 300);
+    return { set_number: idx + 1, weight, reps, is_failure: isFailure, notes };
+  });
+}
+
+function validateGymUnit(v) {
+  const u = String(v ?? '').trim().toLowerCase();
+  if (!GYM_UNITS.includes(u)) throw new HttpError(400, 'unit must be "kg" or "lb"');
+  return u;
+}
+
+async function assertOwnedIds(env, table, userId, ids, label) {
+  if (!ids.length) return;
+  for (let i = 0; i < ids.length; i += 80) {
+    const chunk = ids.slice(i, i + 80);
+    const { results } = await env.DB.prepare(
+      `SELECT id FROM ${table} WHERE user_id = ? AND id IN (${chunk.map(() => '?').join(',')})`
+    ).bind(userId, ...chunk).all();
+    if (results.length !== chunk.length) throw new HttpError(404, `One or more ${label} were not found`);
+  }
+}
+
+async function fetchSetsByLogIds(env, logIds) {
+  const map = new Map();
+  const unique = [...new Set(logIds.filter((id) => id != null))];
+  for (let i = 0; i < unique.length; i += 80) {
+    const chunk = unique.slice(i, i + 80);
+    const { results } = await env.DB.prepare(
+      `SELECT id, log_id, set_number, weight, reps, is_failure, notes
+       FROM gym_sets WHERE log_id IN (${chunk.map(() => '?').join(',')}) ORDER BY log_id, set_number`
+    ).bind(...chunk).all();
+    for (const s of results) {
+      if (!map.has(s.log_id)) map.set(s.log_id, []);
+      map.get(s.log_id).push({
+        id: s.id,
+        set_number: s.set_number,
+        weight: s.weight,
+        reps: s.reps,
+        is_failure: !!s.is_failure,
+        notes: s.notes,
+      });
+    }
+  }
+  return map;
+}
+
+const gymLogOut = (r, setsByLog) => ({
+  id: r.id,
+  exercise_id: r.exercise_id,
+  exercise_name: r.exercise_name,
+  routine_id: r.routine_id,
+  routine_name: r.routine_name ?? null,
+  unit: r.unit,
+  notes: r.notes,
+  performed_at: r.performed_at,
+  created_at: r.created_at,
+  sets: setsByLog.get(r.id) || [],
+});
+
+const isUniqueErr = (e) => String(e?.message || '').toLowerCase().includes('unique constraint');
+
+async function getGymOverview({ env, user }) {
+  const [exRes, rtRes, linkRes, statsRes, bestRes, recentRes] = await Promise.all([
+    env.DB.prepare('SELECT id, name, unit, notes, created_at FROM gym_exercises WHERE user_id = ? ORDER BY lower(name)').bind(user.id).all(),
+    env.DB.prepare('SELECT id, name, description, created_at FROM gym_routines WHERE user_id = ? ORDER BY lower(name)').bind(user.id).all(),
+    env.DB.prepare(
+      `SELECT re.routine_id, re.exercise_id, re.sort_order
+       FROM gym_routine_exercises re
+       JOIN gym_routines r ON r.id = re.routine_id
+       JOIN gym_exercises e ON e.id = re.exercise_id
+       WHERE r.user_id = ? AND e.user_id = ?
+       ORDER BY re.sort_order, lower(e.name)`
+    ).bind(user.id, user.id).all(),
+    env.DB.prepare(
+      `SELECT exercise_id, COUNT(*) AS log_count
+       FROM gym_logs WHERE user_id = ? GROUP BY exercise_id`
+    ).bind(user.id).all(),
+    env.DB.prepare(
+      `SELECT l.exercise_id, MAX(s.weight) AS best_weight
+       FROM gym_logs l
+       JOIN gym_exercises e ON e.id = l.exercise_id
+       JOIN gym_sets s ON s.log_id = l.id
+       WHERE l.user_id = ? AND l.unit = e.unit
+       GROUP BY l.exercise_id`
+    ).bind(user.id).all(),
+    env.DB.prepare(
+      `SELECT l.id, l.exercise_id, e.name AS exercise_name, l.routine_id, r.name AS routine_name,
+              l.unit, l.notes, l.performed_at, l.created_at
+       FROM gym_logs l
+       JOIN gym_exercises e ON e.id = l.exercise_id
+       LEFT JOIN gym_routines r ON r.id = l.routine_id AND r.user_id = l.user_id
+       WHERE l.user_id = ?
+       ORDER BY l.performed_at DESC, l.id DESC
+       LIMIT 30`
+    ).bind(user.id).all(),
+  ]);
+
+  // Fetch the most recent log per exercise so every exercise can pre-fill last time's sets.
+  const latestRes = await env.DB.prepare(
+    `SELECT l.id, l.exercise_id, e.name AS exercise_name, l.routine_id, r.name AS routine_name,
+            l.unit, l.notes, l.performed_at, l.created_at
+     FROM (
+       SELECT id, ROW_NUMBER() OVER (PARTITION BY exercise_id ORDER BY performed_at DESC, id DESC) AS rn
+       FROM gym_logs WHERE user_id = ?
+     ) ranked
+     JOIN gym_logs l ON l.id = ranked.id
+     JOIN gym_exercises e ON e.id = l.exercise_id
+     LEFT JOIN gym_routines r ON r.id = l.routine_id AND r.user_id = l.user_id
+     WHERE ranked.rn = 1`
+  ).bind(user.id).all();
+
+  const setsByLog = await fetchSetsByLogIds(env, [
+    ...recentRes.results.map((r) => r.id),
+    ...latestRes.results.map((r) => r.id),
+  ]);
+
+  const routineIdsByEx = new Map();
+  const exIdsByRoutine = new Map();
+  for (const link of linkRes.results) {
+    if (!routineIdsByEx.has(link.exercise_id)) routineIdsByEx.set(link.exercise_id, []);
+    routineIdsByEx.get(link.exercise_id).push(link.routine_id);
+    if (!exIdsByRoutine.has(link.routine_id)) exIdsByRoutine.set(link.routine_id, []);
+    exIdsByRoutine.get(link.routine_id).push(link.exercise_id);
+  }
+  const countByEx = new Map(statsRes.results.map((r) => [r.exercise_id, r.log_count]));
+  const bestByEx = new Map(bestRes.results.map((r) => [r.exercise_id, r.best_weight]));
+  const lastByEx = new Map(latestRes.results.map((r) => [r.exercise_id, gymLogOut(r, setsByLog)]));
+
+  return json({
+    exercises: exRes.results.map((e) => ({
+      id: e.id,
+      name: e.name,
+      unit: e.unit,
+      notes: e.notes,
+      created_at: e.created_at,
+      routine_ids: routineIdsByEx.get(e.id) || [],
+      log_count: countByEx.get(e.id) || 0,
+      best_weight: bestByEx.has(e.id) ? bestByEx.get(e.id) : null,
+      last_log: lastByEx.get(e.id) || null,
+    })),
+    routines: rtRes.results.map((r) => ({
+      id: r.id,
+      name: r.name,
+      description: r.description,
+      created_at: r.created_at,
+      exercise_ids: exIdsByRoutine.get(r.id) || [],
+    })),
+    recent_logs: recentRes.results.map((r) => gymLogOut(r, setsByLog)),
+  });
+}
+
+async function createGymExercise({ env, user, body }) {
+  const name = str(body.name ?? '', 'name', 1, 80);
+  const unit = validateGymUnit(body.unit ?? 'kg');
+  const notes = body.notes == null ? '' : str(body.notes, 'notes', 0, 500);
+  const routineIds = validateIdList(body.routine_ids, 'routine_ids');
+  await assertOwnedIds(env, 'gym_routines', user.id, routineIds, 'routines');
+
+  let res;
+  try {
+    res = await env.DB.prepare(
+      'INSERT INTO gym_exercises (user_id, name, unit, notes) VALUES (?, ?, ?, ?)'
+    ).bind(user.id, name, unit, notes).run();
+  } catch (e) {
+    if (isUniqueErr(e)) throw new HttpError(409, 'You already have an exercise with that name');
+    throw e;
+  }
+  const exId = res.meta.last_row_id;
+
+  if (routineIds.length) {
+    const stmts = routineIds.map((rid) =>
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO gym_routine_exercises (routine_id, exercise_id, sort_order)
+         VALUES (?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM gym_routine_exercises WHERE routine_id = ?), 0))`
+      ).bind(rid, exId, rid)
+    );
+    await env.DB.batch(stmts);
+  }
+
+  const exercise = await env.DB.prepare(
+    'SELECT id, name, unit, notes, created_at FROM gym_exercises WHERE id = ? AND user_id = ?'
+  ).bind(exId, user.id).first();
+  return json({ exercise: { ...exercise, routine_ids: routineIds, log_count: 0, best_weight: null, last_log: null } }, 201);
+}
+
+async function getGymExercise({ env, user, params }) {
+  const exId = parsePositiveId(params.id, 'exercise');
+  const ex = await env.DB.prepare(
+    'SELECT id, name, unit, notes, created_at FROM gym_exercises WHERE id = ? AND user_id = ?'
+  ).bind(exId, user.id).first();
+  if (!ex) throw new HttpError(404, 'No such exercise');
+
+  const [linksRes, logsRes, setsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT re.routine_id FROM gym_routine_exercises re
+       JOIN gym_routines r ON r.id = re.routine_id
+       WHERE re.exercise_id = ? AND r.user_id = ?`
+    ).bind(exId, user.id).all(),
+    env.DB.prepare(
+      `SELECT l.id, l.exercise_id, e.name AS exercise_name, l.routine_id, r.name AS routine_name,
+              l.unit, l.notes, l.performed_at, l.created_at
+       FROM gym_logs l
+       JOIN gym_exercises e ON e.id = l.exercise_id
+       LEFT JOIN gym_routines r ON r.id = l.routine_id AND r.user_id = l.user_id
+       WHERE l.user_id = ? AND l.exercise_id = ?
+       ORDER BY l.performed_at DESC, l.id DESC
+       LIMIT 500`
+    ).bind(user.id, exId).all(),
+    env.DB.prepare(
+      `SELECT s.id, s.log_id, s.set_number, s.weight, s.reps, s.is_failure, s.notes
+       FROM gym_sets s
+       JOIN gym_logs l ON l.id = s.log_id
+       WHERE l.user_id = ? AND l.exercise_id = ?
+       ORDER BY s.log_id, s.set_number`
+    ).bind(user.id, exId).all(),
+  ]);
+
+  const setsByLog = new Map();
+  for (const s of setsRes.results) {
+    if (!setsByLog.has(s.log_id)) setsByLog.set(s.log_id, []);
+    setsByLog.get(s.log_id).push({
+      id: s.id, set_number: s.set_number, weight: s.weight, reps: s.reps, is_failure: !!s.is_failure, notes: s.notes,
+    });
+  }
+  const logs = logsRes.results.map((r) => gymLogOut(r, setsByLog));
+  const routineIds = linksRes.results.map((r) => r.routine_id);
+  return json({ exercise: { ...ex, routine_ids: routineIds }, logs });
+}
+
+async function updateGymExercise({ env, user, params, body }) {
+  const exId = parsePositiveId(params.id, 'exercise');
+  const existing = await env.DB.prepare('SELECT id FROM gym_exercises WHERE id = ? AND user_id = ?').bind(exId, user.id).first();
+  if (!existing) throw new HttpError(404, 'No such exercise');
+
+  const sets = {};
+  if ('name' in body) sets.name = str(body.name ?? '', 'name', 1, 80);
+  if ('unit' in body) sets.unit = validateGymUnit(body.unit);
+  if ('notes' in body) sets.notes = str(body.notes ?? '', 'notes', 0, 500);
+
+  const keys = Object.keys(sets);
+  if (keys.length) {
+    try {
+      await env.DB.prepare(`UPDATE gym_exercises SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ? AND user_id = ?`)
+        .bind(...keys.map((k) => sets[k]), exId, user.id).run();
+    } catch (e) {
+      if (isUniqueErr(e)) throw new HttpError(409, 'You already have an exercise with that name');
+      throw e;
+    }
+  }
+
+  if ('routine_ids' in body) {
+    const routineIds = validateIdList(body.routine_ids, 'routine_ids');
+    await assertOwnedIds(env, 'gym_routines', user.id, routineIds, 'routines');
+    const curLinks = await env.DB.prepare(
+      `SELECT re.routine_id FROM gym_routine_exercises re
+       JOIN gym_routines r ON r.id = re.routine_id
+       WHERE re.exercise_id = ? AND r.user_id = ?`
+    ).bind(exId, user.id).all();
+    const curSet = new Set(curLinks.results.map((r) => r.routine_id));
+    const nextSet = new Set(routineIds);
+    const stmts = [];
+    for (const oldRid of curSet) {
+      if (!nextSet.has(oldRid)) {
+        stmts.push(env.DB.prepare('DELETE FROM gym_routine_exercises WHERE routine_id = ? AND exercise_id = ?').bind(oldRid, exId));
+      }
+    }
+    for (const newRid of nextSet) {
+      if (!curSet.has(newRid)) {
+        stmts.push(env.DB.prepare(
+          `INSERT OR IGNORE INTO gym_routine_exercises (routine_id, exercise_id, sort_order)
+           VALUES (?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM gym_routine_exercises WHERE routine_id = ?), 0))`
+        ).bind(newRid, exId, newRid));
+      }
+    }
+    if (stmts.length) await env.DB.batch(stmts);
+  }
+
+  const [fresh, links] = await Promise.all([
+    env.DB.prepare('SELECT id, name, unit, notes, created_at FROM gym_exercises WHERE id = ? AND user_id = ?').bind(exId, user.id).first(),
+    env.DB.prepare(
+      `SELECT re.routine_id FROM gym_routine_exercises re
+       JOIN gym_routines r ON r.id = re.routine_id
+       WHERE re.exercise_id = ? AND r.user_id = ?`
+    ).bind(exId, user.id).all(),
+  ]);
+  return json({ exercise: { ...fresh, routine_ids: links.results.map((r) => r.routine_id) } });
+}
+
+async function deleteGymExercise({ env, user, params }) {
+  const exId = parsePositiveId(params.id, 'exercise');
+  const res = await env.DB.prepare('DELETE FROM gym_exercises WHERE id = ? AND user_id = ?').bind(exId, user.id).run();
+  if (!res.meta.changes) throw new HttpError(404, 'No such exercise');
+  return json({ ok: true });
+}
+
+async function createGymRoutine({ env, user, body }) {
+  const name = str(body.name ?? '', 'name', 1, 60);
+  const description = body.description == null ? '' : str(body.description, 'description', 0, 300);
+  const exerciseIds = validateIdList(body.exercise_ids, 'exercise_ids');
+  await assertOwnedIds(env, 'gym_exercises', user.id, exerciseIds, 'exercises');
+
+  let res;
+  try {
+    res = await env.DB.prepare(
+      'INSERT INTO gym_routines (user_id, name, description) VALUES (?, ?, ?)'
+    ).bind(user.id, name, description).run();
+  } catch (e) {
+    if (isUniqueErr(e)) throw new HttpError(409, 'You already have a routine with that name');
+    throw e;
+  }
+  const rtId = res.meta.last_row_id;
+  if (exerciseIds.length) {
+    await env.DB.batch(exerciseIds.map((exId, idx) =>
+      env.DB.prepare('INSERT INTO gym_routine_exercises (routine_id, exercise_id, sort_order) VALUES (?, ?, ?)').bind(rtId, exId, idx)
+    ));
+  }
+  const routine = await env.DB.prepare('SELECT id, name, description, created_at FROM gym_routines WHERE id = ? AND user_id = ?').bind(rtId, user.id).first();
+  return json({ routine: { ...routine, exercise_ids: exerciseIds } }, 201);
+}
+
+async function updateGymRoutine({ env, user, params, body }) {
+  const rtId = parsePositiveId(params.id, 'routine');
+  const existing = await env.DB.prepare('SELECT id FROM gym_routines WHERE id = ? AND user_id = ?').bind(rtId, user.id).first();
+  if (!existing) throw new HttpError(404, 'No such routine');
+
+  const sets = {};
+  if ('name' in body) sets.name = str(body.name ?? '', 'name', 1, 60);
+  if ('description' in body) sets.description = str(body.description ?? '', 'description', 0, 300);
+  const keys = Object.keys(sets);
+  if (keys.length) {
+    try {
+      await env.DB.prepare(`UPDATE gym_routines SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ? AND user_id = ?`)
+        .bind(...keys.map((k) => sets[k]), rtId, user.id).run();
+    } catch (e) {
+      if (isUniqueErr(e)) throw new HttpError(409, 'You already have a routine with that name');
+      throw e;
+    }
+  }
+  if ('exercise_ids' in body) {
+    const exerciseIds = validateIdList(body.exercise_ids, 'exercise_ids');
+    await assertOwnedIds(env, 'gym_exercises', user.id, exerciseIds, 'exercises');
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM gym_routine_exercises WHERE routine_id = ?').bind(rtId),
+      ...exerciseIds.map((exId, idx) =>
+        env.DB.prepare('INSERT INTO gym_routine_exercises (routine_id, exercise_id, sort_order) VALUES (?, ?, ?)').bind(rtId, exId, idx)
+      ),
+    ]);
+  }
+  const [fresh, links] = await Promise.all([
+    env.DB.prepare('SELECT id, name, description, created_at FROM gym_routines WHERE id = ? AND user_id = ?').bind(rtId, user.id).first(),
+    env.DB.prepare(
+      `SELECT re.exercise_id FROM gym_routine_exercises re
+       JOIN gym_exercises e ON e.id = re.exercise_id
+       WHERE re.routine_id = ? AND e.user_id = ?
+       ORDER BY re.sort_order, lower(e.name)`
+    ).bind(rtId, user.id).all(),
+  ]);
+  return json({ routine: { ...fresh, exercise_ids: links.results.map((r) => r.exercise_id) } });
+}
+
+async function deleteGymRoutine({ env, user, params }) {
+  const rtId = parsePositiveId(params.id, 'routine');
+  const res = await env.DB.prepare('DELETE FROM gym_routines WHERE id = ? AND user_id = ?').bind(rtId, user.id).run();
+  if (!res.meta.changes) throw new HttpError(404, 'No such routine');
+  return json({ ok: true });
+}
+
+async function createGymLog({ env, user, body }) {
+  const exId = parsePositiveId(body.exercise_id, 'exercise');
+  const ex = await env.DB.prepare('SELECT id, name, unit FROM gym_exercises WHERE id = ? AND user_id = ?').bind(exId, user.id).first();
+  if (!ex) throw new HttpError(404, 'No such exercise');
+
+  let routineId = null;
+  if (body.routine_id !== undefined && body.routine_id !== null && body.routine_id !== '') {
+    routineId = parsePositiveId(body.routine_id, 'routine');
+    await assertOwnedIds(env, 'gym_routines', user.id, [routineId], 'routines');
+  }
+  const performedAt = 'performed_at' in body && body.performed_at ? isoTime(body.performed_at, 'performed_at') : nowIso();
+  const notes = body.notes == null ? '' : str(body.notes, 'notes', 0, 500);
+  const sets = validateGymSets(body.sets);
+
+  const res = await env.DB.prepare(
+    'INSERT INTO gym_logs (user_id, exercise_id, routine_id, unit, notes, performed_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).bind(user.id, ex.id, routineId, ex.unit, notes, performedAt).run();
+  const logId = res.meta.last_row_id;
+
+  await env.DB.batch(sets.map((s) =>
+    env.DB.prepare(
+      'INSERT INTO gym_sets (log_id, set_number, weight, reps, is_failure, notes) VALUES (?, ?, ?, ?, ?, ?)'
+    ).bind(logId, s.set_number, s.weight, s.reps, s.is_failure, s.notes)
+  ));
+
+  const row = await env.DB.prepare(
+    `SELECT l.id, l.exercise_id, e.name AS exercise_name, l.routine_id, r.name AS routine_name,
+            l.unit, l.notes, l.performed_at, l.created_at
+     FROM gym_logs l
+     JOIN gym_exercises e ON e.id = l.exercise_id
+     LEFT JOIN gym_routines r ON r.id = l.routine_id AND r.user_id = l.user_id
+     WHERE l.id = ? AND l.user_id = ?`
+  ).bind(logId, user.id).first();
+  const setsByLog = await fetchSetsByLogIds(env, [logId]);
+  return json({ log: gymLogOut(row, setsByLog) }, 201);
+}
+
+async function updateGymLog({ env, user, params, body }) {
+  const logId = parsePositiveId(params.id, 'log');
+  const existing = await env.DB.prepare('SELECT id FROM gym_logs WHERE id = ? AND user_id = ?').bind(logId, user.id).first();
+  if (!existing) throw new HttpError(404, 'No such workout log');
+
+  const updates = {};
+  if ('performed_at' in body) updates.performed_at = isoTime(body.performed_at, 'performed_at');
+  if ('notes' in body) updates.notes = str(body.notes ?? '', 'notes', 0, 500);
+  if ('routine_id' in body) {
+    if (body.routine_id === null || body.routine_id === '') {
+      updates.routine_id = null;
+    } else {
+      const rid = parsePositiveId(body.routine_id, 'routine');
+      await assertOwnedIds(env, 'gym_routines', user.id, [rid], 'routines');
+      updates.routine_id = rid;
+    }
+  }
+  const stmts = [];
+  const keys = Object.keys(updates);
+  if (keys.length) {
+    stmts.push(env.DB.prepare(`UPDATE gym_logs SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ? AND user_id = ?`)
+      .bind(...keys.map((k) => updates[k]), logId, user.id));
+  }
+  if ('sets' in body) {
+    const sets = validateGymSets(body.sets);
+    stmts.push(env.DB.prepare('DELETE FROM gym_sets WHERE log_id = ?').bind(logId));
+    for (const s of sets) {
+      stmts.push(env.DB.prepare(
+        'INSERT INTO gym_sets (log_id, set_number, weight, reps, is_failure, notes) VALUES (?, ?, ?, ?, ?, ?)'
+      ).bind(logId, s.set_number, s.weight, s.reps, s.is_failure, s.notes));
+    }
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+
+  const row = await env.DB.prepare(
+    `SELECT l.id, l.exercise_id, e.name AS exercise_name, l.routine_id, r.name AS routine_name,
+            l.unit, l.notes, l.performed_at, l.created_at
+     FROM gym_logs l
+     JOIN gym_exercises e ON e.id = l.exercise_id
+     LEFT JOIN gym_routines r ON r.id = l.routine_id AND r.user_id = l.user_id
+     WHERE l.id = ? AND l.user_id = ?`
+  ).bind(logId, user.id).first();
+  const setsByLog = await fetchSetsByLogIds(env, [logId]);
+  return json({ log: gymLogOut(row, setsByLog) });
+}
+
+async function deleteGymLog({ env, user, params }) {
+  const logId = parsePositiveId(params.id, 'log');
+  const res = await env.DB.prepare('DELETE FROM gym_logs WHERE id = ? AND user_id = ?').bind(logId, user.id).run();
+  if (!res.meta.changes) throw new HttpError(404, 'No such workout log');
+  return json({ ok: true });
+}
+
+function parseCsvRows(text) {
+  const clean = text.replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') { field += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && clean[i + 1] === '\n') i++;
+      row.push(field);
+      field = '';
+      if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (inQuotes) throw new HttpError(400, 'CSV has an unclosed quoted field');
+  row.push(field);
+  if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+  return rows;
+}
+
+function parseBoolYesNo(val, rowNum) {
+  const v = String(val ?? '').trim().toLowerCase();
+  if (v === '' || v === 'no' || v === 'n' || v === 'false' || v === '0') return 0;
+  if (v === 'yes' || v === 'y' || v === 'true' || v === '1') return 1;
+  throw new HttpError(400, `Row ${rowNum}: Failed_Set must be Yes or No`);
+}
+
+function logSignature(performedAt, sets) {
+  const s = sets.map((x) => `${x.weight}|${x.reps}|${x.is_failure ? 1 : 0}|${x.notes || ''}`).join(';');
+  return `${performedAt}::${s}`;
+}
+
+async function importGymCsv({ env, user, body }) {
+  const csv = typeof body.csv === 'string' ? body.csv : '';
+  if (!csv.trim()) throw new HttpError(400, 'CSV content is empty');
+  if (csv.length > 500_000) throw new HttpError(400, 'CSV file is too large (max 500 KB)');
+
+  const rows = parseCsvRows(csv);
+  if (rows.length < 2) throw new HttpError(400, 'CSV must include a header row and at least one data row');
+  if (rows.length > 2001) throw new HttpError(400, 'CSV has too many rows (max 2000 set rows per import)');
+
+  const header = rows[0].map((h) => h.trim().toLowerCase());
+  const col = (name) => header.indexOf(name);
+  const idxDate = col('date');
+  const idxSession = col('session');
+  const idxExercise = col('exercise');
+  const idxSet = col('set');
+  const idxReps = col('reps');
+  const idxWeight = col('weight');
+  const idxUnit = col('unit');
+  const idxFail = col('failed_set');
+  const idxNotes = col('notes');
+
+  const missing = ['date', 'exercise', 'reps', 'weight', 'unit'].filter((h) => col(h) === -1);
+  if (missing.length) throw new HttpError(400, `CSV is missing required column(s): ${missing.join(', ')}`);
+
+  // Group set rows into workout logs by (date, session, exercise) in CSV order.
+  const groups = new Map();
+  const groupOrder = [];
+  const exUnitSeen = new Map();
+  const dateCount = new Map();
+
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const rowNum = i + 1;
+    const date = dateOnly(String(r[idxDate] ?? '').trim(), `Row ${rowNum} Date`);
+    const session = idxSession >= 0 ? str(String(r[idxSession] ?? ''), `Row ${rowNum} Session`, 0, 60) : '';
+    const exercise = str(String(r[idxExercise] ?? ''), `Row ${rowNum} Exercise`, 1, 80);
+    const unit = validateGymUnit(r[idxUnit]);
+    const exKey = exercise.toLowerCase();
+    if (exUnitSeen.has(exKey) && exUnitSeen.get(exKey) !== unit) {
+      throw new HttpError(400, `Row ${rowNum}: "${exercise}" mixes ${exUnitSeen.get(exKey)} and ${unit} in this CSV`);
+    }
+    exUnitSeen.set(exKey, unit);
+
+    const isFailure = idxFail >= 0 ? parseBoolYesNo(r[idxFail], rowNum) : 0;
+    const weight = num(r[idxWeight], `Row ${rowNum} Weight`, 0, 2000);
+    if (weight === null) throw new HttpError(400, `Row ${rowNum}: Weight is required`);
+    const reps = num(r[idxReps], `Row ${rowNum} Reps`, isFailure ? 0 : 1, 1000, { integer: true });
+    if (reps === null) throw new HttpError(400, `Row ${rowNum}: Reps is required`);
+    const setOrder = idxSet >= 0 && String(r[idxSet] ?? '').trim() !== ''
+      ? num(r[idxSet], `Row ${rowNum} Set`, 1, 1000, { integer: true })
+      : null;
+    const notes = idxNotes >= 0 ? str(String(r[idxNotes] ?? ''), `Row ${rowNum} Notes`, 0, 300) : '';
+
+    const gKey = `${date}\0${session.toLowerCase()}\0${exKey}`;
+    if (!groups.has(gKey)) {
+      const offsetMin = dateCount.get(date) || 0;
+      dateCount.set(date, offsetMin + 1);
+      const performedAt = new Date(Date.parse(middayIso(date, env)) + offsetMin * 60_000).toISOString();
+      groups.set(gKey, { date, performedAt, session, exercise, unit, sets: [] });
+      groupOrder.push(gKey);
+    }
+    const g = groups.get(gKey);
+    g.sets.push({ _order: setOrder ?? g.sets.length + 1, _idx: i, weight, reps, is_failure: isFailure, notes });
+  }
+
+  for (const gKey of groupOrder) {
+    const g = groups.get(gKey);
+    if (g.sets.length > 50) throw new HttpError(400, `${g.exercise} on ${g.date} has more than 50 sets`);
+    g.sets.sort((a, b) => a._order - b._order || a._idx - b._idx);
+    g.sets = g.sets.map((s, idx) => ({ set_number: idx + 1, weight: s.weight, reps: s.reps, is_failure: s.is_failure, notes: s.notes }));
+  }
+
+  // Load existing routines, exercises, links, and logs for this user only.
+  const [exRes, rtRes, linkRes, existingLogsRes] = await Promise.all([
+    env.DB.prepare('SELECT id, name, unit FROM gym_exercises WHERE user_id = ?').bind(user.id).all(),
+    env.DB.prepare('SELECT id, name FROM gym_routines WHERE user_id = ?').bind(user.id).all(),
+    env.DB.prepare(
+      `SELECT re.routine_id, re.exercise_id, re.sort_order
+       FROM gym_routine_exercises re
+       JOIN gym_routines r ON r.id = re.routine_id
+       WHERE r.user_id = ?`
+    ).bind(user.id).all(),
+    env.DB.prepare('SELECT id, exercise_id, performed_at FROM gym_logs WHERE user_id = ?').bind(user.id).all(),
+  ]);
+
+  const exByKey = new Map(exRes.results.map((e) => [e.name.toLowerCase(), e]));
+  const rtByKey = new Map(rtRes.results.map((r) => [r.name.toLowerCase(), r]));
+  const existingLinks = new Set(linkRes.results.map((l) => `${l.routine_id}:${l.exercise_id}`));
+  const maxOrderByRt = new Map();
+  for (const l of linkRes.results) {
+    maxOrderByRt.set(l.routine_id, Math.max(maxOrderByRt.get(l.routine_id) ?? -1, l.sort_order));
+  }
+
+  const existingSetsByLog = await fetchSetsByLogIds(env, existingLogsRes.results.map((l) => l.id));
+  const existingLogSigs = new Set(
+    existingLogsRes.results.map((l) => `${l.exercise_id}::${logSignature(l.performed_at, existingSetsByLog.get(l.id) || [])}`)
+  );
+
+  let routinesCreated = 0;
+  let exercisesCreated = 0;
+  let logsImported = 0;
+  let logsSkipped = 0;
+  let setsImported = 0;
+  const linkStmts = [];
+
+  for (const gKey of groupOrder) {
+    const g = groups.get(gKey);
+    let routineId = null;
+    if (g.session) {
+      const rKey = g.session.toLowerCase();
+      if (!rtByKey.has(rKey)) {
+        const res = await env.DB.prepare('INSERT INTO gym_routines (user_id, name) VALUES (?, ?)').bind(user.id, g.session).run();
+        const rt = { id: res.meta.last_row_id, name: g.session };
+        rtByKey.set(rKey, rt);
+        routinesCreated++;
+      }
+      routineId = rtByKey.get(rKey).id;
+    }
+
+    const eKey = g.exercise.toLowerCase();
+    if (!exByKey.has(eKey)) {
+      const res = await env.DB.prepare('INSERT INTO gym_exercises (user_id, name, unit) VALUES (?, ?, ?)').bind(user.id, g.exercise, g.unit).run();
+      const ex = { id: res.meta.last_row_id, name: g.exercise, unit: g.unit };
+      exByKey.set(eKey, ex);
+      exercisesCreated++;
+    }
+    const exerciseId = exByKey.get(eKey).id;
+
+    if (routineId !== null) {
+      const lk = `${routineId}:${exerciseId}`;
+      if (!existingLinks.has(lk)) {
+        const nextOrder = (maxOrderByRt.get(routineId) ?? -1) + 1;
+        maxOrderByRt.set(routineId, nextOrder);
+        existingLinks.add(lk);
+        linkStmts.push(
+          env.DB.prepare('INSERT OR IGNORE INTO gym_routine_exercises (routine_id, exercise_id, sort_order) VALUES (?, ?, ?)')
+            .bind(routineId, exerciseId, nextOrder)
+        );
+      }
+    }
+
+    const sig = `${exerciseId}::${logSignature(g.performedAt, g.sets)}`;
+    if (existingLogSigs.has(sig)) {
+      logsSkipped++;
+      continue;
+    }
+    existingLogSigs.add(sig);
+
+    const logRes = await env.DB.prepare(
+      'INSERT INTO gym_logs (user_id, exercise_id, routine_id, unit, notes, performed_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).bind(user.id, exerciseId, routineId, g.unit, '', g.performedAt).run();
+    const logId = logRes.meta.last_row_id;
+
+    await env.DB.batch(g.sets.map((s) =>
+      env.DB.prepare(
+        'INSERT INTO gym_sets (log_id, set_number, weight, reps, is_failure, notes) VALUES (?, ?, ?, ?, ?, ?)'
+      ).bind(logId, s.set_number, s.weight, s.reps, s.is_failure, s.notes)
+    ));
+    logsImported++;
+    setsImported += g.sets.length;
+  }
+
+  if (linkStmts.length) await env.DB.batch(linkStmts);
+
+  return json({
+    routines_created: routinesCreated,
+    exercises_created: exercisesCreated,
+    logs_imported: logsImported,
+    logs_skipped: logsSkipped,
+    sets_imported: setsImported,
+  }, 201);
+}
+
 // ---------- router ----------
 
 const routes = [
@@ -530,6 +1242,18 @@ const routes = [
   ['GET', '/api/weight', listMetrics, true],
   ['POST', '/api/weight', upsertMetrics, true],
   ['DELETE', '/api/weight/:date', deleteMetric, true],
+  ['GET', '/api/gym/overview', getGymOverview, true],
+  ['POST', '/api/gym/import', importGymCsv, true],
+  ['POST', '/api/gym/exercises', createGymExercise, true],
+  ['GET', '/api/gym/exercises/:id', getGymExercise, true],
+  ['PATCH', '/api/gym/exercises/:id', updateGymExercise, true],
+  ['DELETE', '/api/gym/exercises/:id', deleteGymExercise, true],
+  ['POST', '/api/gym/routines', createGymRoutine, true],
+  ['PATCH', '/api/gym/routines/:id', updateGymRoutine, true],
+  ['DELETE', '/api/gym/routines/:id', deleteGymRoutine, true],
+  ['POST', '/api/gym/logs', createGymLog, true],
+  ['PATCH', '/api/gym/logs/:id', updateGymLog, true],
+  ['DELETE', '/api/gym/logs/:id', deleteGymLog, true],
 ].map(([method, path, handler, auth]) => {
   const names = [];
   const re = new RegExp('^' + path.replace(/:(\w+)/g, (_, n) => (names.push(n), '([^/]+)')) + '/?$');

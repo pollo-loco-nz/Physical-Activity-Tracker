@@ -43,6 +43,7 @@
       <a href="#/" class="brand"><span class="brand-mark">●</span> <span data-app-name>MILF</span></a>
       <nav class="nav">
         <a href="#/" data-nav="dashboard">Dashboard</a>
+        <a href="#/gym" data-nav="gym">Gym</a>
         <a href="#/api" data-nav="api">API</a>
       </nav>
       <div class="topbar-right">
@@ -93,6 +94,117 @@
       <button class="btn primary" type="submit">Save weight</button>
     </form>
     <datalist id="type-list"></datalist>
+  </dialog>
+
+  <!-- Gym: log exercise dialog -->
+  <dialog id="gym-log-dialog" class="dialog dialog-wide">
+    <div class="dialog-head">
+      <h2 id="gym-log-title">Log exercise</h2>
+      <button class="icon-btn" data-close aria-label="Close">✕</button>
+    </div>
+    <form id="gym-log-form" class="stack">
+      <input type="hidden" name="log_id">
+      <label id="gym-log-ex-wrap">Exercise / machine
+        <select name="exercise_id" required></select>
+      </label>
+      <div class="row">
+        <label>Date &amp; time <input name="performed_at" type="datetime-local" required></label>
+        <label>Routine <select name="routine_id"></select></label>
+      </div>
+      <div id="gym-last-hint" class="gym-hint" hidden></div>
+      <div class="gym-sets-section">
+        <div class="gym-sets-head">
+          <span>Sets</span>
+          <span class="unit-pill" id="gym-log-unit">kg</span>
+        </div>
+        <div class="gym-set-labels">
+          <span>#</span>
+          <span id="gym-log-weight-label">Weight (kg)</span>
+          <span>Reps</span>
+          <span>Fail</span>
+          <span></span>
+        </div>
+        <div id="gym-sets-rows" class="gym-sets-rows"></div>
+        <button type="button" class="btn btn-sm" id="gym-add-set">+ Add set</button>
+      </div>
+      <label>Session notes <textarea name="notes" maxlength="500" rows="2" placeholder="Optional (e.g. felt strong, adjusted seat)"></textarea></label>
+      <p class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="btn danger" type="button" id="gym-log-delete" hidden>Delete</button>
+        <button class="btn primary" type="submit">Save workout</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Gym: create/edit exercise dialog -->
+  <dialog id="gym-exercise-dialog" class="dialog">
+    <div class="dialog-head">
+      <h2 id="gym-ex-title">New exercise</h2>
+      <button class="icon-btn" data-close aria-label="Close">✕</button>
+    </div>
+    <form id="gym-exercise-form" class="stack">
+      <input type="hidden" name="exercise_id">
+      <label>Exercise / machine name <input name="name" maxlength="80" required placeholder="e.g. Leg press"></label>
+      <fieldset class="gym-unit-pick">
+        <legend>Machine unit</legend>
+        <div class="unit-options">
+          <label class="unit-opt"><input type="radio" name="unit" value="kg" checked><span>kg (kilograms)</span></label>
+          <label class="unit-opt"><input type="radio" name="unit" value="lb"><span>lb (pounds)</span></label>
+        </div>
+        <p class="muted small" style="margin:4px 0 0">Progress charts plot strictly in this unit.</p>
+      </fieldset>
+      <fieldset class="gym-checklist" id="gym-ex-routines-wrap" hidden>
+        <legend>Routines (pick as many as apply)</legend>
+        <div id="gym-ex-routines" class="gym-check-grid"></div>
+      </fieldset>
+      <label>Machine notes <textarea name="notes" maxlength="500" rows="2" placeholder="Optional (e.g. seat 4, pin 7, brand)"></textarea></label>
+      <p class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="btn danger" type="button" id="gym-ex-delete" hidden>Delete</button>
+        <button class="btn primary" type="submit">Save exercise</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Gym: create/edit routine dialog -->
+  <dialog id="gym-routine-dialog" class="dialog">
+    <div class="dialog-head">
+      <h2 id="gym-rt-title">New routine</h2>
+      <button class="icon-btn" data-close aria-label="Close">✕</button>
+    </div>
+    <form id="gym-routine-form" class="stack">
+      <input type="hidden" name="routine_id">
+      <label>Routine name <input name="name" maxlength="60" required placeholder="e.g. Leg day, Upper body"></label>
+      <label>Description <textarea name="description" maxlength="300" rows="2" placeholder="Optional"></textarea></label>
+      <fieldset class="gym-checklist" id="gym-rt-exercises-wrap" hidden>
+        <legend>Exercises in this routine</legend>
+        <p class="muted small" style="margin:0 0 6px">Exercises can belong to more than one routine.</p>
+        <div id="gym-rt-exercises" class="gym-check-grid"></div>
+      </fieldset>
+      <p class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="btn danger" type="button" id="gym-rt-delete" hidden>Delete</button>
+        <button class="btn primary" type="submit">Save routine</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Gym: import CSV dialog -->
+  <dialog id="gym-import-dialog" class="dialog">
+    <div class="dialog-head">
+      <h2>Import workouts CSV</h2>
+      <button class="icon-btn" data-close aria-label="Close">✕</button>
+    </div>
+    <form id="gym-import-form" class="stack">
+      <p class="muted small" style="margin:0">Upload a CSV with columns <code>Date</code>, <code>Exercise</code>, <code>Reps</code>, <code>Weight</code>, <code>Unit</code> (optional: <code>Session</code>, <code>Set</code>, <code>Failed_Set</code>, <code>Notes</code>). Extra columns like <code>Weight_kg</code> and <code>Volume_kg</code> are ignored.</p>
+      <label>CSV file <input name="csv_file" type="file" accept=".csv,text/csv" required></label>
+      <div id="gym-import-preview" class="gym-hint" hidden></div>
+      <p class="muted small" style="margin:0">Imports privately into your profile. Duplicate workouts are skipped automatically.</p>
+      <p class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="btn primary" type="submit">Import CSV</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

@@ -11,7 +11,13 @@ const startOfWeek = (d) => {
   return addDays(s, -((s.getDay() + 6) % 7));
 }; // Monday
 const fmtNum = (n, dp = 0) => Number(n).toLocaleString(undefined, { maximumFractionDigits: dp });
-const state = { me: null, config: null, charts: [], feedTimer: null };
+const state = {
+  me: null,
+  config: null,
+  charts: [],
+  feedTimer: null,
+  gym: { exercises: [], routines: [], recent_logs: [], activeRoutine: 'all' },
+};
 
 // ---------- API ----------
 async function api(path, { method = 'GET', body } = {}) {
@@ -624,6 +630,7 @@ function renderApiDocs(view) {
     ['GET', '/api/users/:username', 'One person with all their activities and stats.'],
     ['GET', '/api/me', 'Your own profile.'],
     ['PATCH', '/api/me', 'Update <code>display_name</code>, <code>bio</code>, <code>height_cm</code>, <code>target_weight_kg</code>, <code>maori_mode</code>, <code>fruit</code>, <code>color</code>.'],
+    ['GET', '/api/gym/overview', 'Private to your account: your gym exercises, routines, and recent logs.'],
   ];
   view.innerHTML =
     `<div class="settings api-doc">` +
@@ -635,6 +642,683 @@ function renderApiDocs(view) {
     `</div>`;
 }
 
+// ---------- gym (private per logged-in user) ----------
+const fmtWeight = (w, unit) => `${fmtNum(w, 2)} ${unit}`;
+function fmtDateTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  const label = sameYear ? dayLabel(d) : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  return `${label} · ${time}`;
+}
+function toLocalDateTimeInput(isoOrDate) {
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function gymSetPills(sets, unit) {
+  if (!sets?.length) return '';
+  return `<div class="gym-set-pills">${sets.map((s) => {
+    const title = s.is_failure ? `Set ${s.set_number}: failure${s.notes ? ' — ' + s.notes : ''}` : s.notes ? `Set ${s.set_number}: ${s.notes}` : `Set ${s.set_number}`;
+    return `<span class="set-pill${s.is_failure ? ' fail' : ''}" title="${esc(title)}">${fmtNum(s.weight, 2)} ${esc(unit)} × ${s.reps}${s.is_failure ? ' <span class="f-tag">F</span>' : ''}</span>`;
+  }).join('')}</div>`;
+}
+function gymSetSummary(sets, unit) {
+  if (!sets?.length) return '';
+  return sets.map((s) => `${fmtNum(s.weight, 2)} ${unit} × ${s.reps}${s.is_failure ? ' (failure)' : ''}`).join(', ');
+}
+function gymRoutineMap() {
+  return new Map(state.gym.routines.map((r) => [r.id, r]));
+}
+function gymExerciseMap() {
+  return new Map(state.gym.exercises.map((e) => [e.id, e]));
+}
+function gymRoutineTags(routineIds) {
+  const rMap = gymRoutineMap();
+  const names = (routineIds || []).map((id) => rMap.get(id)).filter(Boolean);
+  if (!names.length) return '';
+  return `<div class="gym-tags">${names.map((r) => `<span class="pill">${esc(r.name)}</span>`).join('')}</div>`;
+}
+async function loadGymOverview() {
+  const data = await api('/gym/overview');
+  state.gym.exercises = data.exercises;
+  state.gym.routines = data.routines;
+  state.gym.recent_logs = data.recent_logs;
+  if (state.gym.activeRoutine !== 'all' && state.gym.activeRoutine !== 'unassigned') {
+    if (!state.gym.routines.some((r) => String(r.id) === String(state.gym.activeRoutine))) {
+      state.gym.activeRoutine = 'all';
+    }
+  }
+}
+
+async function renderGym(view) {
+  document.title = `Gym · ${state.config.app_name}`;
+  await loadGymOverview();
+
+  const draw = () => {
+    const { exercises, routines, activeRoutine } = state.gym;
+    const exMap = gymExerciseMap();
+    const rMap = gymRoutineMap();
+    const unassigned = exercises.filter((e) => !e.routine_ids.length);
+    const currentRoutine = activeRoutine !== 'all' && activeRoutine !== 'unassigned' ? rMap.get(Number(activeRoutine)) : null;
+
+    let shownExercises;
+    if (currentRoutine) {
+      shownExercises = currentRoutine.exercise_ids.map((id) => exMap.get(id)).filter(Boolean);
+    } else if (activeRoutine === 'unassigned') {
+      shownExercises = unassigned;
+    } else {
+      shownExercises = exercises;
+    }
+
+    const chipsHtml = (routines.length || exercises.length)
+      ? `<section class="card"><div class="gym-routine-bar">` +
+        `<button type="button" class="routine-chip${activeRoutine === 'all' ? ' active' : ''}" data-routine-filter="all">All <span class="chip-count">${exercises.length}</span></button>` +
+        routines.map((r) => `<button type="button" class="routine-chip${String(activeRoutine) === String(r.id) ? ' active' : ''}" data-routine-filter="${r.id}">${esc(r.name)} <span class="chip-count">${r.exercise_ids.length}</span></button>`).join('') +
+        (unassigned.length && routines.length ? `<button type="button" class="routine-chip${activeRoutine === 'unassigned' ? ' active' : ''}" data-routine-filter="unassigned">Unassigned <span class="chip-count">${unassigned.length}</span></button>` : '') +
+        `</div>` +
+        (currentRoutine
+          ? `<div class="gym-routine-meta"><div><strong>${esc(currentRoutine.name)}</strong>${currentRoutine.description ? `<div class="muted small">${esc(currentRoutine.description)}</div>` : ''}</div><button type="button" class="btn btn-sm" data-edit-routine="${currentRoutine.id}">Edit routine</button></div>`
+          : '') +
+        `</section>`
+      : '';
+
+    const exercisesHtml = shownExercises.length
+      ? `<div class="gym-ex-grid">${shownExercises.map((ex) => {
+          const last = ex.last_log;
+          const failNotes = last ? last.sets.filter((s) => s.is_failure && s.notes).map((s) => `Set ${s.set_number}: ${s.notes}`) : [];
+          return `<article class="gym-ex-card">` +
+            `<div class="gym-ex-top"><a class="gym-ex-name" href="#/gym/e/${ex.id}">${esc(ex.name)}</a><span class="unit-pill">${esc(ex.unit)}</span></div>` +
+            gymRoutineTags(ex.routine_ids) +
+            (ex.notes ? `<div class="muted small" style="overflow-wrap:anywhere">${esc(ex.notes)}</div>` : '') +
+            `<div class="gym-ex-last">` +
+            (last
+              ? `<div><strong>Last:</strong> ${esc(fmtDateTime(last.performed_at))}${ex.best_weight != null ? ` · Best <strong>${esc(fmtWeight(ex.best_weight, ex.unit))}</strong>` : ''}</div>` +
+                gymSetPills(last.sets, last.unit) +
+                (failNotes.length ? `<div class="gym-set-note">${esc(failNotes.join(' · '))}</div>` : '')
+              : `<div>No workouts logged yet.</div>`) +
+            `</div>` +
+            `<div class="gym-ex-btns">` +
+            `<button type="button" class="btn primary btn-sm" data-log-ex="${ex.id}">+ Log</button>` +
+            `<a class="btn btn-sm" href="#/gym/e/${ex.id}">History</a>` +
+            `<button type="button" class="link-btn" data-edit-ex="${ex.id}">Edit</button>` +
+            `</div></article>`;
+        }).join('')}</div>`
+      : `<section class="card gym-empty">` +
+        (exercises.length === 0
+          ? `<h2>Start your private gym tracker</h2><p class="muted">Create your machines and exercises (each locked to kg or lb), group them into routines like Leg day or Upper body, or import past workouts from a CSV.</p><div class="gym-actions"><button type="button" class="btn primary" data-new-ex>+ Add first exercise</button><button type="button" class="btn" data-new-routine>+ New routine</button><button type="button" class="btn" data-import-csv>Import CSV</button></div>`
+          : currentRoutine
+            ? `<h2>No exercises in ${esc(currentRoutine.name)} yet</h2><p class="muted">Edit this routine to assign exercises (an exercise can belong to multiple routines).</p><button type="button" class="btn" data-edit-routine="${currentRoutine.id}">Edit routine</button>`
+            : `<p class="muted">No unassigned exercises.</p>`) +
+        `</section>`;
+
+    view.innerHTML =
+      `<section class="card"><div class="gym-header">` +
+      `<div><div class="gym-title-row"><h1>Gym</h1><span class="private-badge" title="Only you can see your gym data">🔒 Private</span></div>` +
+      `<p class="muted small" style="margin:4px 0 0">Only your logged-in profile can see these exercises, routines, and logs.</p></div>` +
+      `<div class="gym-actions">` +
+      (exercises.length ? `<button type="button" class="btn primary" data-quick-log>+ Log exercise</button>` : '') +
+      `<button type="button" class="btn${exercises.length ? '' : ' primary'}" data-new-ex>+ Exercise</button>` +
+      `<button type="button" class="btn" data-new-routine>+ Routine</button>` +
+      `<button type="button" class="btn" data-import-csv>Import CSV</button>` +
+      `</div></div></section>` +
+      chipsHtml +
+      exercisesHtml;
+  };
+
+  draw();
+
+  view.addEventListener('click', async (e) => {
+    const rf = e.target.closest('[data-routine-filter]');
+    if (rf) {
+      state.gym.activeRoutine = rf.dataset.routineFilter;
+      draw();
+      return;
+    }
+    const exMap = gymExerciseMap();
+    const rMap = gymRoutineMap();
+    const active = state.gym.activeRoutine;
+    const currentRoutine = active !== 'all' && active !== 'unassigned' ? rMap.get(Number(active)) : null;
+
+    if (e.target.closest('[data-new-ex]')) {
+      openGymExercise(null, currentRoutine ? [currentRoutine.id] : []);
+      return;
+    }
+    if (e.target.closest('[data-new-routine]')) {
+      openGymRoutine(null);
+      return;
+    }
+    if (e.target.closest('[data-import-csv]')) {
+      openGymImport();
+      return;
+    }
+    if (e.target.closest('[data-quick-log]')) {
+      const list = currentRoutine
+        ? currentRoutine.exercise_ids.map((id) => exMap.get(id)).filter(Boolean)
+        : active === 'unassigned'
+          ? state.gym.exercises.filter((ex) => !ex.routine_ids.length)
+          : state.gym.exercises;
+      openGymLog({ exerciseId: list[0]?.id ?? state.gym.exercises[0]?.id, routineId: currentRoutine?.id ?? null });
+      return;
+    }
+    const logEx = e.target.closest('[data-log-ex]');
+    if (logEx) {
+      openGymLog({ exerciseId: Number(logEx.dataset.logEx), routineId: currentRoutine?.id ?? null });
+      return;
+    }
+    const editEx = e.target.closest('[data-edit-ex]');
+    if (editEx) {
+      const ex = exMap.get(Number(editEx.dataset.editEx));
+      if (ex) openGymExercise(ex);
+      return;
+    }
+    const editRt = e.target.closest('[data-edit-routine]');
+    if (editRt) {
+      const rt = rMap.get(Number(editRt.dataset.editRoutine));
+      if (rt) openGymRoutine(rt);
+    }
+  });
+}
+
+async function renderGymExercise(view, idParam) {
+  const [detail] = await Promise.all([
+    api(`/gym/exercises/${encodeURIComponent(idParam)}`),
+    loadGymOverview(),
+  ]);
+  const ex = detail.exercise;
+  const logs = detail.logs;
+  const exInOverview = state.gym.exercises.find((item) => item.id === ex.id);
+  const lastLog = logs[0] || null;
+  if (exInOverview) exInOverview.last_log = lastLog;
+
+  document.title = `${ex.name} · Gym · ${state.config.app_name}`;
+  const matchingLogs = logs.filter((l) => l.unit === ex.unit && l.sets.length);
+  const mismatchedCount = logs.filter((l) => l.unit !== ex.unit).length;
+  const bestWeight = matchingLogs.length
+    ? Math.max(...matchingLogs.flatMap((l) => l.sets.map((s) => s.weight)))
+    : null;
+  const lastTopWeight = lastLog?.sets?.length && lastLog.unit === ex.unit
+    ? Math.max(...lastLog.sets.map((s) => s.weight))
+    : null;
+  const failureCount = logs.reduce((sum, l) => sum + l.sets.filter((s) => s.is_failure).length, 0);
+
+  view.innerHTML =
+    `<section class="card">` +
+    `<a class="gym-back" href="#/gym">← Back to Gym</a>` +
+    `<div class="gym-header" style="margin-top:8px">` +
+    `<div><div class="gym-title-row"><h1>${esc(ex.name)}</h1><span class="unit-pill">${esc(ex.unit)}</span><span class="private-badge">🔒 Private</span></div>` +
+    `<div style="margin-top:6px">${gymRoutineTags(ex.routine_ids)}</div>` +
+    (ex.notes ? `<p class="gym-ex-notes">${esc(ex.notes)}</p>` : '') +
+    `</div>` +
+    `<div class="gym-actions">` +
+    `<button type="button" class="btn primary" id="gym-ex-log-btn">+ Log exercise</button>` +
+    `<button type="button" class="btn" id="gym-ex-edit-btn">Edit</button>` +
+    `</div></div></section>` +
+    `<div class="tiles">` +
+    `<div class="tile"><div class="label">Sessions</div><div class="value">${fmtNum(logs.length)}</div></div>` +
+    `<div class="tile"><div class="label">Last top weight</div><div class="value">${lastTopWeight != null ? `${fmtNum(lastTopWeight, 2)} <small>${esc(ex.unit)}</small>` : '—'}</div></div>` +
+    `<div class="tile"><div class="label">Best weight</div><div class="value">${bestWeight != null ? `${fmtNum(bestWeight, 2)} <small>${esc(ex.unit)}</small>` : '—'}</div></div>` +
+    `<div class="tile"><div class="label">Failure sets</div><div class="value">${fmtNum(failureCount)}</div></div>` +
+    `</div>` +
+    `<section class="card"><div class="card-head"><h2>Weight progress</h2><span class="muted">Top weight per session (${esc(ex.unit)})</span></div>` +
+    `<div class="chart-box" id="gym-ex-chart"></div>` +
+    (mismatchedCount ? `<p class="muted small" style="margin:10px 0 0">${mismatchedCount} earlier ${mismatchedCount === 1 ? 'log was' : 'logs were'} saved in a different unit and excluded from this ${esc(ex.unit)} chart.</p>` : '') +
+    `</section>` +
+    `<section class="card"><div class="card-head"><h2>History</h2><span class="muted">${logs.length} ${logs.length === 1 ? 'session' : 'sessions'}</span></div>` +
+    (logs.length
+      ? logs.map((log) => `<div class="gym-history-item">` +
+          `<div class="gym-history-head"><div><div class="gym-history-when"><strong>${esc(fmtDateTime(log.performed_at))}</strong>` +
+          (log.routine_name ? ` · <span class="pill">${esc(log.routine_name)}</span>` : '') +
+          ` <span class="unit-pill">${esc(log.unit)}</span></div></div>` +
+          `<div class="act-actions"><button type="button" class="link-btn" data-edit-log="${log.id}">Edit</button><button type="button" class="link-btn" data-del-log="${log.id}">Delete</button></div></div>` +
+          `<div class="board-wrap"><table class="board"><thead><tr><th>Set</th><th class="num">Weight (${esc(log.unit)})</th><th class="num">Reps</th><th>Failure</th><th>Notes</th></tr></thead>` +
+          `<tbody>${log.sets.map((s) => `<tr><td>${s.set_number}</td><td class="num">${fmtNum(s.weight, 2)} ${esc(log.unit)}</td><td class="num">${s.reps}</td><td>${s.is_failure ? '<span class="fail-pill">Failure</span>' : '—'}</td><td class="muted">${esc(s.notes || '—')}</td></tr>`).join('')}</tbody></table></div>` +
+          (log.notes ? `<div class="gym-history-notes">${esc(log.notes)}</div>` : '') +
+          `</div>`).join('')
+      : `<p class="muted" style="margin:0">No sessions logged for ${esc(ex.name)} yet. Hit <b>+ Log exercise</b> to record your first one.</p>`) +
+    `</section>`;
+
+  const ordered = [...matchingLogs].reverse();
+  const accent = cssVar('--accent') || '#ff5a36';
+  const danger = cssVar('--danger') || '#d93b3b';
+  const chartData = ordered.map((l) => {
+    const top = Math.max(...l.sets.map((s) => s.weight));
+    const topFailed = l.sets.some((s) => s.weight === top && s.is_failure);
+    return { y: top, log: l, topFailed };
+  });
+  makeChart('gym-ex-chart', {
+    type: 'line',
+    data: {
+      labels: ordered.map((l) => shortDay(new Date(l.performed_at))),
+      datasets: [{
+        label: `Weight (${ex.unit})`,
+        data: chartData.map((p) => p.y),
+        borderColor: accent,
+        backgroundColor: alpha(accent, 0.14),
+        fill: true,
+        tension: 0.25,
+        borderWidth: 2.5,
+        pointRadius: 4,
+        pointHoverRadius: 6,
+        pointBackgroundColor: chartData.map((p) => (p.topFailed ? danger : accent)),
+        pointBorderColor: cssVar('--surface'),
+        pointBorderWidth: 1.5,
+      }],
+    },
+    options: {
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          mode: 'index',
+          intersect: false,
+          callbacks: {
+            title: (items) => {
+              const p = chartData[items[0].dataIndex];
+              return p ? fmtDateTime(p.log.performed_at) : '';
+            },
+            label: (item) => {
+              const p = chartData[item.dataIndex];
+              return `Top weight: ${fmtNum(p.y, 2)} ${ex.unit}`;
+            },
+            afterLabel: (item) => {
+              const p = chartData[item.dataIndex];
+              if (!p) return '';
+              return `Sets: ${gymSetSummary(p.log.sets, p.log.unit)}`;
+            },
+          },
+        },
+      },
+      scales: {
+        y: {
+          title: { display: true, text: `Weight (${ex.unit})` },
+          beginAtZero: false,
+        },
+        x: { ticks: { maxTicksLimit: 8 } },
+      },
+    },
+  }, `Log a session in ${ex.unit} to see your weight progress graph`);
+
+  $('#gym-ex-log-btn').addEventListener('click', () => openGymLog({ exerciseId: ex.id }));
+  $('#gym-ex-edit-btn').addEventListener('click', () => openGymExercise(ex));
+  view.addEventListener('click', async (e) => {
+    const editLog = e.target.closest('[data-edit-log]');
+    if (editLog) {
+      const log = logs.find((l) => String(l.id) === editLog.dataset.editLog);
+      if (log) openGymLog({ existing: log });
+      return;
+    }
+    const delLog = e.target.closest('[data-del-log]');
+    if (delLog && confirm('Delete this workout log?')) {
+      await api(`/gym/logs/${delLog.dataset.delLog}`, { method: 'DELETE' });
+      toast('Workout deleted');
+      route();
+    }
+  });
+}
+
+// ---------- gym dialogs ----------
+function gymSetRowHtml(idx, s = {}) {
+  const isFail = !!s.is_failure;
+  const noteVal = s.notes ?? '';
+  const showNote = isFail || noteVal.length > 0;
+  return `<div class="gym-set-row${isFail ? ' is-fail' : ''}">` +
+    `<div class="gym-set-main">` +
+    `<span class="gym-set-num">${idx + 1}</span>` +
+    `<input type="number" name="weight" step="any" min="0" max="2000" inputmode="decimal" placeholder="0" required value="${s.weight ?? ''}">` +
+    `<input type="number" name="reps" step="1" min="${isFail ? 0 : 1}" max="1000" inputmode="numeric" placeholder="0" required value="${s.reps ?? ''}">` +
+    `<label class="fail-toggle" title="Mark as failure set"><input type="checkbox" name="is_failure"${isFail ? ' checked' : ''}><span>Fail</span></label>` +
+    `<button type="button" class="icon-btn gym-set-remove" data-remove-set aria-label="Remove set">✕</button>` +
+    `</div>` +
+    `<input type="text" class="gym-set-note-input" name="set_notes" maxlength="300" placeholder="Optional note (e.g. failed on rep 7, spotter helped)" value="${esc(noteVal)}"${showNote ? '' : ' hidden'}>` +
+    `</div>`;
+}
+
+function renumberGymSets() {
+  $$('#gym-sets-rows .gym-set-row').forEach((row, i) => {
+    const n = $('.gym-set-num', row);
+    if (n) n.textContent = String(i + 1);
+  });
+}
+
+function applyGymExerciseToLogForm(exerciseId, existing = null) {
+  const ex = state.gym.exercises.find((item) => item.id === Number(exerciseId));
+  const unit = existing ? existing.unit : (ex?.unit || 'kg');
+  $('#gym-log-unit').textContent = unit;
+  $('#gym-log-weight-label').textContent = `Weight (${unit})`;
+  const hint = $('#gym-last-hint');
+  const rowsEl = $('#gym-sets-rows');
+
+  if (existing) {
+    hint.hidden = true;
+    rowsEl.innerHTML = existing.sets.map((s, i) => gymSetRowHtml(i, s)).join('');
+  } else if (ex?.last_log?.sets?.length) {
+    const last = ex.last_log;
+    hint.hidden = false;
+    hint.innerHTML = `Pre-filled from last time (<strong>${esc(fmtDateTime(last.performed_at))}</strong>): ${esc(gymSetSummary(last.sets, last.unit))}`;
+    // Carry over last time's set count, weights, and reps; leave failure unchecked so it's logged only when it happens.
+    rowsEl.innerHTML = last.sets.map((s, i) => gymSetRowHtml(i, { weight: s.weight, reps: s.reps, is_failure: false, notes: '' })).join('');
+  } else {
+    hint.hidden = true;
+    rowsEl.innerHTML = [0, 1, 2].map((i) => gymSetRowHtml(i, {})).join('');
+  }
+}
+
+function openGymLog({ exerciseId = null, routineId = null, existing = null } = {}) {
+  const dlg = $('#gym-log-dialog');
+  const f = $('#gym-log-form');
+  f.reset();
+  $('.form-error', f).textContent = '';
+
+  const exSelect = f.exercise_id;
+  exSelect.innerHTML = state.gym.exercises.map((ex) => `<option value="${ex.id}">${esc(ex.name)} (${esc(ex.unit)})</option>`).join('');
+  const rtSelect = f.routine_id;
+  rtSelect.innerHTML = `<option value="">None</option>` + state.gym.routines.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('');
+
+  if (existing) {
+    $('#gym-log-title').textContent = `Edit ${existing.exercise_name}`;
+    f.log_id.value = existing.id;
+    exSelect.value = String(existing.exercise_id);
+    exSelect.disabled = true;
+    $('#gym-log-ex-wrap').hidden = false;
+    f.performed_at.value = toLocalDateTimeInput(existing.performed_at);
+    rtSelect.value = existing.routine_id ? String(existing.routine_id) : '';
+    f.notes.value = existing.notes || '';
+    $('button[type=submit]', f).textContent = 'Save changes';
+    $('#gym-log-delete').hidden = false;
+    applyGymExerciseToLogForm(existing.exercise_id, existing);
+  } else {
+    const chosenId = exerciseId ?? state.gym.exercises[0]?.id;
+    $('#gym-log-title').textContent = 'Log exercise';
+    f.log_id.value = '';
+    exSelect.disabled = false;
+    exSelect.value = chosenId != null ? String(chosenId) : '';
+    $('#gym-log-ex-wrap').hidden = false;
+    f.performed_at.value = toLocalDateTimeInput(new Date());
+    rtSelect.value = routineId ? String(routineId) : '';
+    f.notes.value = '';
+    $('button[type=submit]', f).textContent = 'Save workout';
+    $('#gym-log-delete').hidden = true;
+    applyGymExerciseToLogForm(chosenId, null);
+  }
+  dlg.showModal();
+}
+
+function openGymExercise(existing = null, defaultRoutineIds = []) {
+  const dlg = $('#gym-exercise-dialog');
+  const f = $('#gym-exercise-form');
+  f.reset();
+  $('.form-error', f).textContent = '';
+
+  const routines = state.gym.routines;
+  const wrap = $('#gym-ex-routines-wrap');
+  const grid = $('#gym-ex-routines');
+  if (routines.length) {
+    wrap.hidden = false;
+    const selected = new Set(existing ? (existing.routine_ids || []) : defaultRoutineIds);
+    grid.innerHTML = routines.map((r) => `<label class="gym-check-item"><input type="checkbox" name="routine_ids" value="${r.id}"${selected.has(r.id) ? ' checked' : ''}><span>${esc(r.name)}</span></label>`).join('');
+  } else {
+    wrap.hidden = true;
+    grid.innerHTML = '';
+  }
+
+  if (existing) {
+    $('#gym-ex-title').textContent = 'Edit exercise';
+    f.exercise_id.value = existing.id;
+    f.name.value = existing.name;
+    f.unit.value = existing.unit;
+    f.notes.value = existing.notes || '';
+    $('#gym-ex-delete').hidden = false;
+  } else {
+    $('#gym-ex-title').textContent = 'New exercise';
+    f.exercise_id.value = '';
+    f.unit.value = 'kg';
+    $('#gym-ex-delete').hidden = true;
+  }
+  dlg.showModal();
+  f.name.focus();
+}
+
+function openGymRoutine(existing = null) {
+  const dlg = $('#gym-routine-dialog');
+  const f = $('#gym-routine-form');
+  f.reset();
+  $('.form-error', f).textContent = '';
+
+  const exercises = state.gym.exercises;
+  const wrap = $('#gym-rt-exercises-wrap');
+  const grid = $('#gym-rt-exercises');
+  if (exercises.length) {
+    wrap.hidden = false;
+    const selected = new Set(existing ? (existing.exercise_ids || []) : []);
+    grid.innerHTML = exercises.map((ex) => `<label class="gym-check-item"><input type="checkbox" name="exercise_ids" value="${ex.id}"${selected.has(ex.id) ? ' checked' : ''}><span>${esc(ex.name)} <span class="muted small">(${esc(ex.unit)})</span></span></label>`).join('');
+  } else {
+    wrap.hidden = true;
+    grid.innerHTML = '';
+  }
+
+  if (existing) {
+    $('#gym-rt-title').textContent = 'Edit routine';
+    f.routine_id.value = existing.id;
+    f.name.value = existing.name;
+    f.description.value = existing.description || '';
+    $('#gym-rt-delete').hidden = false;
+  } else {
+    $('#gym-rt-title').textContent = 'New routine';
+    f.routine_id.value = '';
+    $('#gym-rt-delete').hidden = true;
+  }
+  dlg.showModal();
+  f.name.focus();
+}
+
+function openGymImport() {
+  const dlg = $('#gym-import-dialog');
+  const f = $('#gym-import-form');
+  f.reset();
+  $('.form-error', f).textContent = '';
+  $('#gym-import-preview').hidden = true;
+  $('#gym-import-preview').textContent = '';
+  dlg.showModal();
+}
+
+function wireGymDialogs() {
+  const bindClose = (dlg) => {
+    $('[data-close]', dlg).addEventListener('click', () => dlg.close());
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+  };
+  const logDlg = $('#gym-log-dialog');
+  const exDlg = $('#gym-exercise-dialog');
+  const rtDlg = $('#gym-routine-dialog');
+  const impDlg = $('#gym-import-dialog');
+  [logDlg, exDlg, rtDlg, impDlg].forEach(bindClose);
+
+  const impForm = $('#gym-import-form');
+  impForm.csv_file.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    const preview = $('#gym-import-preview');
+    $('.form-error', impForm).textContent = '';
+    if (!file) { preview.hidden = true; return; }
+    const text = await file.text();
+    const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const dataRows = Math.max(0, lines.length - 1);
+    preview.hidden = false;
+    preview.innerHTML = `Ready to import <strong>${esc(file.name)}</strong> (${fmtNum(dataRows)} set ${dataRows === 1 ? 'row' : 'rows'}).`;
+  });
+  impForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = $('.form-error', impForm);
+    const btn = $('button[type=submit]', impForm);
+    err.textContent = '';
+    const file = impForm.csv_file.files?.[0];
+    if (!file) { err.textContent = 'Choose a CSV file first'; return; }
+    btn.disabled = true;
+    try {
+      const csv = await file.text();
+      const res = await api('/gym/import', { method: 'POST', body: { csv } });
+      impDlg.close();
+      const bits = [`${res.logs_imported} ${res.logs_imported === 1 ? 'workout' : 'workouts'} (${res.sets_imported} sets)`];
+      if (res.exercises_created) bits.push(`${res.exercises_created} new ${res.exercises_created === 1 ? 'exercise' : 'exercises'}`);
+      if (res.routines_created) bits.push(`${res.routines_created} new ${res.routines_created === 1 ? 'routine' : 'routines'}`);
+      if (res.logs_skipped) bits.push(`${res.logs_skipped} duplicate${res.logs_skipped === 1 ? '' : 's'} skipped`);
+      toast(`Imported ${bits.join(' · ')}`);
+      route();
+    } catch (ex) {
+      err.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  const logForm = $('#gym-log-form');
+  logForm.exercise_id.addEventListener('change', (e) => {
+    if (!logForm.log_id.value) applyGymExerciseToLogForm(e.target.value, null);
+  });
+  $('#gym-add-set').addEventListener('click', () => {
+    const rows = $$('#gym-sets-rows .gym-set-row');
+    const last = rows[rows.length - 1];
+    const seed = last ? { weight: $('[name="weight"]', last).value, reps: $('[name="reps"]', last).value } : {};
+    $('#gym-sets-rows').insertAdjacentHTML('beforeend', gymSetRowHtml(rows.length, seed));
+  });
+  $('#gym-sets-rows').addEventListener('click', (e) => {
+    const rm = e.target.closest('[data-remove-set]');
+    if (!rm) return;
+    const rows = $$('#gym-sets-rows .gym-set-row');
+    if (rows.length <= 1) {
+      toast('Keep at least one set');
+      return;
+    }
+    rm.closest('.gym-set-row').remove();
+    renumberGymSets();
+  });
+  $('#gym-sets-rows').addEventListener('change', (e) => {
+    if (e.target.name !== 'is_failure') return;
+    const row = e.target.closest('.gym-set-row');
+    const noteInput = $('[name="set_notes"]', row);
+    const repsInput = $('[name="reps"]', row);
+    const checked = e.target.checked;
+    row.classList.toggle('is-fail', checked);
+    repsInput.min = checked ? '0' : '1';
+    noteInput.hidden = !checked && !noteInput.value.trim();
+    if (checked) noteInput.focus();
+  });
+  $('#gym-log-delete').addEventListener('click', async () => {
+    const id = logForm.log_id.value;
+    if (!id || !confirm('Delete this workout log?')) return;
+    await api(`/gym/logs/${id}`, { method: 'DELETE' });
+    logDlg.close();
+    toast('Workout deleted');
+    route();
+  });
+  logForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = $('.form-error', logForm);
+    const btn = $('button[type=submit]', logForm);
+    err.textContent = '';
+    const sets = $$('#gym-sets-rows .gym-set-row').map((row) => ({
+      weight: Number($('[name="weight"]', row).value),
+      reps: Number($('[name="reps"]', row).value),
+      is_failure: $('[name="is_failure"]', row).checked,
+      notes: $('[name="set_notes"]', row).value,
+    }));
+    const performedAt = logForm.performed_at.value ? new Date(logForm.performed_at.value).toISOString() : new Date().toISOString();
+    const body = {
+      exercise_id: Number(logForm.exercise_id.value),
+      routine_id: logForm.routine_id.value ? Number(logForm.routine_id.value) : null,
+      performed_at: performedAt,
+      notes: logForm.notes.value,
+      sets,
+    };
+    btn.disabled = true;
+    try {
+      if (logForm.log_id.value) {
+        const { exercise_id, ...patchBody } = body;
+        await api(`/gym/logs/${logForm.log_id.value}`, { method: 'PATCH', body: patchBody });
+        toast('Workout updated');
+      } else {
+        await api('/gym/logs', { method: 'POST', body });
+        toast('Workout saved');
+      }
+      logDlg.close();
+      route();
+    } catch (ex) {
+      err.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  const exForm = $('#gym-exercise-form');
+  $('#gym-ex-delete').addEventListener('click', async () => {
+    const id = exForm.exercise_id.value;
+    if (!id || !confirm('Delete this exercise and all its workout history?')) return;
+    await api(`/gym/exercises/${id}`, { method: 'DELETE' });
+    exDlg.close();
+    toast('Exercise deleted');
+    if (location.hash.startsWith(`#/gym/e/${id}`)) location.hash = '#/gym';
+    else route();
+  });
+  exForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = $('.form-error', exForm);
+    const btn = $('button[type=submit]', exForm);
+    err.textContent = '';
+    const routineIds = $$('input[name="routine_ids"]:checked', exForm).map((el) => Number(el.value));
+    const body = { name: exForm.name.value, unit: exForm.unit.value, notes: exForm.notes.value, routine_ids: routineIds };
+    btn.disabled = true;
+    try {
+      if (exForm.exercise_id.value) {
+        await api(`/gym/exercises/${exForm.exercise_id.value}`, { method: 'PATCH', body });
+        toast('Exercise updated');
+      } else {
+        await api('/gym/exercises', { method: 'POST', body });
+        toast('Exercise created');
+      }
+      exDlg.close();
+      route();
+    } catch (ex) {
+      err.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  const rtForm = $('#gym-routine-form');
+  $('#gym-rt-delete').addEventListener('click', async () => {
+    const id = rtForm.routine_id.value;
+    if (!id || !confirm('Delete this routine? Your exercises and workout history will be kept.')) return;
+    await api(`/gym/routines/${id}`, { method: 'DELETE' });
+    rtDlg.close();
+    toast('Routine deleted');
+    if (String(state.gym.activeRoutine) === String(id)) state.gym.activeRoutine = 'all';
+    route();
+  });
+  rtForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = $('.form-error', rtForm);
+    const btn = $('button[type=submit]', rtForm);
+    err.textContent = '';
+    const exerciseIds = $$('input[name="exercise_ids"]:checked', rtForm).map((el) => Number(el.value));
+    const body = { name: rtForm.name.value, description: rtForm.description.value, exercise_ids: exerciseIds };
+    btn.disabled = true;
+    try {
+      if (rtForm.routine_id.value) {
+        await api(`/gym/routines/${rtForm.routine_id.value}`, { method: 'PATCH', body });
+        toast('Routine updated');
+      } else {
+        const { routine } = await api('/gym/routines', { method: 'POST', body });
+        state.gym.activeRoutine = String(routine.id);
+        toast('Routine created');
+      }
+      rtDlg.close();
+      route();
+    } catch (ex) {
+      err.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
 // ---------- router ----------
 async function route() {
   if (!state.me) return;
@@ -643,12 +1327,14 @@ async function route() {
   const fresh = view.cloneNode(false);
   view.replaceWith(fresh);
   const hash = location.hash.replace(/^#/, '') || '/';
-  const [, section, arg] = hash.split('/');
+  const [, section, arg, arg2] = hash.split('/');
   $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === (section || 'dashboard')));
   document.title = state.config.app_name;
   fresh.innerHTML = '<div class="loading">Loading…</div>';
   try {
     if (!section) await renderDashboard(fresh);
+    else if (section === 'gym' && arg === 'e' && arg2) await renderGymExercise(fresh, decodeURIComponent(arg2));
+    else if (section === 'gym') await renderGym(fresh);
     else if (section === 'u' && arg) await renderProfile(fresh, decodeURIComponent(arg));
     else if (section === 'settings') await renderSettings(fresh);
     else if (section === 'api') renderApiDocs(fresh);
@@ -756,6 +1442,11 @@ function wireLogDialog() {
 function showAuth() {
   clearInterval(state.feedTimer);
   destroyCharts();
+  state.gym = { exercises: [], routines: [], recent_logs: [], activeRoutine: 'all' };
+  ['#gym-log-dialog', '#gym-exercise-dialog', '#gym-routine-dialog', '#gym-import-dialog'].forEach((s) => {
+    const dlg = $(s);
+    if (dlg?.open) dlg.close();
+  });
   $('#app').hidden = true;
   $('#auth').hidden = false;
   $('[data-auth-tab="register"]').hidden = !state.config.signup_open;
@@ -812,6 +1503,7 @@ async function boot() {
   $('#type-list').innerHTML = state.config.suggested_types.map((t) => `<option value="${esc(t)}">`).join('');
   wireAuth();
   wireLogDialog();
+  wireGymDialogs();
   window.addEventListener('hashchange', route);
   try {
     const { user } = await api('/me');
