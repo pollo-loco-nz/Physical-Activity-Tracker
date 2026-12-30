@@ -390,7 +390,7 @@ async function renderDashboard(view) {
   const ranked = [...users].sort((a, b) => b.orchard.basket - a.orchard.basket || b.activity_count - a.activity_count || a.display_name.localeCompare(b.display_name));
   const medals = ['🥇', '🥈', '🥉'];
   view.innerHTML =
-    `<section class="card"><div class="card-head"><h2>Orchard [Local Dev]</h2><span class="muted">Every activity grows your tree · leaves → flowers → fruit → leaf fall</span></div>` +
+    `<section class="card"><div class="card-head"><h2>Orchard</h2><span class="muted">Every activity grows your tree · leaves → flowers → fruit → leaf fall</span></div>` +
     `<div class="orchard-grid">${ranked.map((u) => `<a class="orchard-cell" href="#/u/${esc(u.username)}">` +
       `${bridesLine(u.orchard)}` +
       `${orchardSvg(u.orchard, u.fruit, { label: u.display_name })}` +
